@@ -30,39 +30,10 @@ CARD_TYPES = [
     # "HCChara",
     # "HCClothes"
 ]
-TRANSLATIONS = {
-    "en": {
-        "title": "KK Cards Classifier",
-        "select_folder": "Select Folder",
-        "start": "Start Classification",
-        "language": "Language",
-        "processing": "Processing...",
-        "done": "Classification Complete!",
-        "select_input": "Please select input folder",
-        "selected_folder": "Selected folder: {}",
-        "processing_file": "Processing file: {}",
-        "total_processed": "Total files processed: {}",
-        "no_folder": "Please select a folder first!"
-    },
-    "zh": {
-        "title": "KK卡片分類器",
-        "select_folder": "選擇資料夾",
-        "start": "開始分類",
-        "language": "語言",
-        "processing": "處理中...",
-        "done": "分類完成！",
-        "select_input": "請選擇輸入資料夾",
-        "selected_folder": "已選擇資料夾: {}",
-        "processing_file": "正在處理檔案: {}",
-        "total_processed": "共處理檔案數: {}",
-        "no_folder": "請先選擇資料夾！"
-    }
-}
-
 @dataclass
 class CardInfo:
     type: str
-    has_timeline: Optional[bool] = None
+    has_timeline: Optional[str] = None  # "dynamic" / "static" / "none"
     duration: Optional[float] = None
 
 class CardClassifier:
@@ -70,32 +41,23 @@ class CardClassifier:
         self.input_folder = input_folder
         self.output_folder = os.path.join(input_folder, "classified")
 
-    def has_valid_files(self):
-        """Check if there are any .png files in the input folder."""
-        for root, _, files in os.walk(self.input_folder):
-            if "classified" not in root:
-                for file in files:
-                    if file.lower().endswith('.png'):
-                        return True
-        return False
-
     def check_card_type(self, file_path: str) -> CardInfo:
         try:
             with open(file_path, 'rb') as f:
                 content = f.read()
-                content_str = content.decode('utf-8', errors='ignore')
 
             # Check if it's KStudio
-            if "KStudio" in content_str:
+            if b"KStudio" in content:
                 card_info = CardInfo(type="KStudio")
-                
+
                 # First check for "timeline" (case-sensitive)
-                if "timeline" in content_str:
+                if b"timeline" in content:
                     # Then check for "Timeline" to determine if it's dynamic or static
-                    if "Timeline" in content_str:
+                    if b"Timeline" in content:
                         card_info.has_timeline = "dynamic"
                         # Check for duration only if it's dynamic
-                        if "duration" in content_str:
+                        if b"duration" in content:
+                            content_str = content.decode('utf-8', errors='ignore')
                             dur_pos = content_str.find("duration")
                             search_pos = dur_pos + len("duration")
                             
@@ -120,7 +82,7 @@ class CardClassifier:
 
             # Check other card types if not KStudio
             for base_type in CARD_TYPES[1:]:
-                if base_type in content_str:
+                if base_type.encode('ascii') in content:
                     return CardInfo(type=base_type)
 
             return CardInfo(type="Unknown")
@@ -154,52 +116,70 @@ class CardClassifier:
                     if card_info.duration > 10:
                         target_dir = os.path.join(dynamic_dir, "movie_duration_gt_10s")
                     else:
-                        target_dir = os.path.join(dynamic_dir, "GIF_duration_elt_10s")
+                        target_dir = os.path.join(dynamic_dir, "GIF_duration_lte_10s")
                 else:
                     target_dir = dynamic_dir
             
         return target_dir
 
+    @staticmethod
+    def unique_destination(target_dir: str, filename: str) -> str:
+        """Return a destination path that doesn't overwrite an existing file."""
+        dest = os.path.join(target_dir, filename)
+        if not os.path.exists(dest):
+            return dest
+        stem, ext = os.path.splitext(filename)
+        counter = 1
+        while True:
+            dest = os.path.join(target_dir, f"{stem} ({counter}){ext}")
+            if not os.path.exists(dest):
+                return dest
+            counter += 1
+
     def classify_files(self, update_progress=None, update_status=None):
-        """Classifies files into different categories."""
+        """Classifies files into different categories.
+
+        Returns False when there is nothing to classify.
+        """
+        # Collect files first, skipping the output folder itself
+        # (compare real paths instead of substring matching, so an input
+        # folder whose name happens to contain "classified" still works)
+        output_abs = os.path.abspath(self.output_folder)
+        pending = []
+        for root, dirs, files in os.walk(self.input_folder):
+            if os.path.abspath(root) == output_abs:
+                dirs[:] = []
+                continue
+            pending.extend(os.path.join(root, file) for file in files)
+
+        total_files = len(pending)
+        if total_files == 0:
+            return False
+
         os.makedirs(self.output_folder, exist_ok=True)
 
-        processed_files = 0
-        total_files = 0
+        for processed_files, file_path in enumerate(pending, start=1):
+            file = os.path.basename(file_path)
 
-        # Calculate total files
-        for root, _, files in os.walk(self.input_folder):
-            if "classified" not in root:
-                total_files += len(files)
+            if update_status:
+                update_status(f"Processing: {file}")
 
-        # Process files
-        for root, _, files in os.walk(self.input_folder):
-            if "classified" not in root:
-                for file in files:
-                    file_path = os.path.join(root, file)
+            # Check if file is a PNG (case-insensitive)
+            if not file.lower().endswith('.png'):
+                target_dir = os.path.join(self.output_folder, "not_png")
+            else:
+                card_info = self.check_card_type(file_path)
 
-                    if update_status:
-                        update_status(f"Processing: {file}")
+                if card_info.type == "Unknown":
+                    target_dir = os.path.join(self.output_folder, "Unknown_cards")
+                else:
+                    target_dir = self.get_target_directory(card_info, self.output_folder)
 
-                    # Check if file is a PNG (case-insensitive)
-                    if not file.lower().endswith('.png'):
-                        not_png_dir = os.path.join(self.output_folder, "not_png")
-                        os.makedirs(not_png_dir, exist_ok=True)
-                        shutil.move(file_path, os.path.join(not_png_dir, file))
-                    else:
-                        card_info = self.check_card_type(file_path)
-                        
-                        if card_info.type == "Unknown":
-                            target_dir = os.path.join(self.output_folder, "Unknown_cards")
-                        else:
-                            target_dir = self.get_target_directory(card_info, self.output_folder)
-                        
-                        os.makedirs(target_dir, exist_ok=True)
-                        shutil.move(file_path, os.path.join(target_dir, file))
+            os.makedirs(target_dir, exist_ok=True)
+            shutil.move(file_path, self.unique_destination(target_dir, file))
 
-                    processed_files += 1
-                    if update_progress:
-                        update_progress(int(processed_files / total_files * 100))
+            if update_progress:
+                update_progress(int(processed_files / total_files * 100))
 
         if update_status:
             update_status("Classification complete!")
@@ -252,13 +232,13 @@ class App(tk.Tk):
             self.input_folder = folder
             self.folder_label.config(text=f"Selected folder: {folder}")
 
+    # 這兩個 callback 會從 worker thread 被呼叫，tkinter 非執行緒安全，
+    # 一律用 after() 把 UI 更新排回主執行緒
     def update_progress(self, value):
-        self.progress_var.set(value)
-        self.update_idletasks()
+        self.after(0, lambda: self.progress_var.set(value))
 
     def update_status(self, text):
-        self.status_label.config(text=text)
-        self.update_idletasks()
+        self.after(0, lambda: self.status_label.config(text=text))
 
     def start_classification(self):
         if not self.input_folder:
@@ -272,18 +252,29 @@ class App(tk.Tk):
         classifier = CardClassifier(self.input_folder)
         
         def classify_thread():
-            success = classifier.classify_files(self.update_progress, self.update_status)
-            if success:
-                self.status_label.config(text="Classification complete!")
-                messagebox.showinfo("Complete", "Classification complete!")
-            else:
-                self.status_label.config(text="No .png files found!")
-                messagebox.showinfo("No Files", "No .png files found in the selected folder!")
-            self.start_button.config(state="normal")
+            try:
+                success = classifier.classify_files(self.update_progress, self.update_status)
+                self.after(0, lambda: self.on_classification_done(success))
+            except Exception as e:
+                self.after(0, lambda: self.on_classification_error(str(e)))
 
         thread = threading.Thread(target=classify_thread)
         thread.daemon = True
         thread.start()
+
+    def on_classification_done(self, success):
+        if success:
+            self.status_label.config(text="Classification complete!")
+            messagebox.showinfo("Complete", "Classification complete!")
+        else:
+            self.status_label.config(text="No files found!")
+            messagebox.showinfo("No Files", "No files found in the selected folder!")
+        self.start_button.config(state="normal")
+
+    def on_classification_error(self, message):
+        self.status_label.config(text="Error!")
+        messagebox.showerror("Error", f"Classification failed: {message}")
+        self.start_button.config(state="normal")
 def main():
     app = App()
     app.mainloop()
